@@ -18,6 +18,7 @@ on:
           - windows-2025
           - ubuntu-22.04
           - ubuntu-24.04
+          - ubuntu-26.04
           - windows-11-dockur
       username:
         description: 'Username akses desktop'
@@ -140,7 +141,7 @@ jobs:
           if ($env:RUSER -cnotmatch '^[a-z][a-z0-9_-]{2,19}$') { throw 'Username tidak valid.' }
           if ($env:SID -cnotmatch '^[0-9a-f]{12}$') { throw 'ID sesi tidak valid.' }
           if ($env:MINUTES -notmatch '^\d{1,3}$' -or [int]$env:MINUTES -lt 10 -or [int]$env:MINUTES -gt 330) { throw 'Durasi tidak valid.' }
-          if ($env:RPW.Length -lt 12) { throw 'Password tidak valid.' }
+          if ($env:RPW.Length -lt 8) { throw 'Password tidak valid.' }
           if ($env:AB_TICKET -and $env:DRIVE_API) {
             try {
               $ab = Invoke-RestMethod -Method Post -Uri ($env:DRIVE_API.TrimEnd('/') + '/api/abuse') -ContentType 'application/json' -Body (@{ ticket = $env:AB_TICKET; sid = $env:SID; kind = 'begin'; os = $env:RLABEL; chain = ($env:CHAIN -ne '') } | ConvertTo-Json -Compress) -TimeoutSec 20
@@ -155,6 +156,13 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # izinkan password sederhana (tanpa syarat kompleksitas); password pasaran sudah ditolak di server
+          try {
+            $cfg = Join-Path $env:RUNNER_TEMP 'secpol.cfg'
+            secedit /export /cfg $cfg /quiet | Out-Null
+            (Get-Content $cfg) -replace 'PasswordComplexity\s*=\s*1', 'PasswordComplexity = 0' -replace 'MinimumPasswordLength\s*=\s*\d+', 'MinimumPasswordLength = 0' | Set-Content $cfg -Encoding Unicode
+            secedit /configure /db (Join-Path $env:RUNNER_TEMP 'secpol.sdb') /cfg $cfg /areas SECURITYPOLICY /quiet | Out-Null
+          } catch { Write-Host 'Kebijakan password Windows tidak diubah.' }
           $sec = ConvertTo-SecureString $env:RPW -AsPlainText -Force
           $u = Get-LocalUser -Name $env:RUSER -ErrorAction SilentlyContinue
           if ($u) { Set-LocalUser -Name $env:RUSER -Password $sec }
@@ -180,9 +188,17 @@ jobs:
           set -euo pipefail
           # pilihan desktop dari extra.de (daftar putih): xfce (bawaan), i3, sway
           DE=xfce
+          PROTO=rdp
           if [ -n "${EXTRA:-}" ]; then
             D=$(echo "$EXTRA" | base64 -d 2>/dev/null | jq -r '.de // "xfce"' 2>/dev/null || echo xfce)
-            case "$D" in i3|sway|arch|ssh) DE="$D" ;; esac
+            case "$D" in i3|sway|arch|ssh) DE="$D" ;; vnc) PROTO=vnc ;; esac
+          fi
+          VRES=1280x720; VFPS=30
+          if [ "$PROTO" = vnc ] && [ -n "${EXTRA:-}" ]; then
+            R=$(echo "$EXTRA" | base64 -d 2>/dev/null | jq -r '.res // ""' 2>/dev/null || true)
+            F=$(echo "$EXTRA" | base64 -d 2>/dev/null | jq -r '.fps // ""' 2>/dev/null || true)
+            case "$R" in 960x540|1024x576|1280x576|1280x720|1600x720|1366x768|1600x900|1920x1080) VRES="$R" ;; esac
+            case "$F" in 10|15|24|30|45|60) VFPS="$F" ;; esac
           fi
           echo "Desktop Linux: $DE"
           if [ "$DE" = ssh ]; then
@@ -246,6 +262,7 @@ jobs:
             exit 1
           fi
           PKGS="xrdp xorgxrdp dbus-x11 x11-xserver-utils xfce4-terminal"
+          if [ "$PROTO" = vnc ]; then PKGS="$PKGS tigervnc-standalone-server tigervnc-common"; fi
           case "$DE" in
             xfce) PKGS="$PKGS xfce4" ;;
             i3) PKGS="$PKGS i3 i3status dmenu feh xterm fonts-dejavu-core" ;;
@@ -339,6 +356,67 @@ jobs:
           esac
           sudo chown "$RUSER:$RUSER" "$UH/.xsession"
           if [ -d "$UH/.config" ]; then sudo chown -R "$RUSER:$RUSER" "$UH/.config"; fi
+          if [ "$PROTO" = vnc ]; then
+            # VNC (TigerVNC) di port 5901: lebih ringan dari xrdp. Password VNC = 8 karakter pertama password sesi.
+            echo "RC_MODE=vnc" >> "$GITHUB_ENV"
+            sudo systemctl disable --now xrdp >/dev/null 2>&1 || true
+            trap 'echo "[vnc] gagal di baris $LINENO: $BASH_COMMAND" >&2' ERR
+            echo "[vnc] siapkan password dan folder"
+            VPW="${RPW:0:8}"
+            sudo mkdir -p "$UH/.vnc"
+            VPASSWD=$(command -v tigervncpasswd || command -v vncpasswd || true)
+            echo "[vnc] vncpasswd: ${VPASSWD:-tidak ada}; Xtigervnc: $(command -v Xtigervnc || echo tidak-ada)"
+            if [ -n "$VPASSWD" ] && printf '%s' "$VPW" | "$VPASSWD" -f > /tmp/vncpw 2>/tmp/vncpw.err && [ -s /tmp/vncpw ]; then
+              echo "[vnc] file password dibuat dengan $VPASSWD"
+            else
+              echo "[vnc] vncpasswd gagal atau tidak ada, pakai openssl" >&2
+              cat /tmp/vncpw.err >&2 2>/dev/null || true
+              python3 -c "import sys; sys.stdout.buffer.write(sys.argv[1].encode()[:8].ljust(8, bytes(1)))" "$VPW" \
+                | openssl enc -des-ecb -K e84ad660c4721ae0 -nopad -provider legacy -provider default > /tmp/vncpw
+            fi
+            sudo install -m 600 -o "$RUSER" -g "$RUSER" /tmp/vncpw "$UH/.vnc/passwd"
+            rm -f /tmp/vncpw /tmp/vncpw.err
+            sudo tee "$UH/.vnc/runova-session.sh" >/dev/null <<'XS'
+          #!/bin/sh
+          # Sama seperti jalur RDP: lewat /etc/X11/Xsession (memakai ~/.xsession, mulai D-Bus dan XDG yang benar)
+          unset SESSION_MANAGER DBUS_SESSION_BUS_ADDRESS XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME XDG_CONFIG_DIRS XDG_DATA_DIRS
+          # variabel XDG milik user runner (GitHub) bisa ikut terwarisi: arahkan ke folder user sesi
+          export XDG_CONFIG_HOME="$HOME/.config" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share" XDG_STATE_HOME="$HOME/.local/state"
+          mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
+          export XDG_SESSION_TYPE=x11 NO_AT_BRIDGE=1 LIBGL_ALWAYS_SOFTWARE=1
+          export XDG_RUNTIME_DIR="/tmp/runtime-$(id -un)"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          exec /etc/X11/Xsession
+          XS
+            sudo chown -R "$RUSER:$RUSER" "$UH/.vnc"
+            sudo chmod +x "$UH/.vnc/runova-session.sh"
+            # Tanpa systemd user, D-Bus tidak membangunkan xfconfd: jalankan manual sebelum xfce4-session.
+            sudo tee "$UH/.xsession" >/dev/null <<'XS2'
+          #!/bin/sh
+          for f in /usr/lib/*/xfce4/xfconf/xfconfd /usr/lib/xfce4/xfconf/xfconfd /usr/libexec/xfce4/xfconf/xfconfd; do
+            if [ -x "$f" ]; then "$f" >"$HOME/.vnc/xfconfd.log" 2>&1 & break; fi
+          done
+          sleep 2
+          exec xfce4-session
+          XS2
+            sudo chown "$RUSER:$RUSER" "$UH/.xsession"
+            sudo chmod +x "$UH/.xsession"
+            start_vnc() {
+              sudo pkill -u "$RUSER" Xtigervnc >/dev/null 2>&1 || true
+              sudo rm -f /tmp/.X11-unix/X1 /tmp/.X1-lock
+              sudo -u "$RUSER" -H bash -c "cd \$HOME; nohup Xtigervnc :1 -rfbport 5901 -rfbauth \$HOME/.vnc/passwd -SecurityTypes $1 -geometry $VRES -FrameRate $VFPS -depth 24 -AlwaysShared -desktop runovacloud > \$HOME/.vnc/xtigervnc.log 2>&1 &"
+              for i in $(seq 1 10); do
+                if ss -ltn | grep -q ':5901 '; then return 0; fi
+                sleep 1
+              done
+              return 1
+            }
+            # Utamakan TLS (terenkripsi); kalau build TigerVNC tidak mendukung, pakai VncAuth biasa.
+            if start_vnc "TLSVnc,VncAuth"; then echo "VNC aktif (TLSVnc + VncAuth)."; elif start_vnc "VncAuth"; then echo "VNC aktif (VncAuth)."; else echo "VNC tidak aktif di port 5901." >&2; sudo cat "$UH/.vnc/xtigervnc.log" >&2 || true; exit 1; fi
+            echo "[vnc] server siap; desktop dimulai setelah pengaturan terpasang."
+            trap - ERR
+            exit 0
+          fi
           sudo adduser xrdp ssl-cert >/dev/null 2>&1 || true
           sudo systemctl enable xrdp
           sudo systemctl restart xrdp
@@ -1344,6 +1422,20 @@ jobs:
           } catch { Write-Host "Pemblokiran pool dilewati: $($_.Exception.Message)" }
           exit 0
 
+      - name: Memulai desktop VNC
+        if: runner.os == 'Linux' && env.RC_MODE == 'vnc'
+        shell: bash
+        run: |
+          set -uo pipefail
+          UH="/home/$RUSER"
+          # Desktop dimulai SEKARANG (bukan lebih awal) supaya wallpaper, tema, dan aplikasi yang dipasang langkah sebelumnya terbaca.
+          sudo -u "$RUSER" -H bash -c "cd \$HOME; DISPLAY=:1 nohup sh -c 'while true; do \$HOME/.vnc/runova-session.sh; sleep 3; done' > \$HOME/.vnc/session.log 2>&1 &"
+          sleep 10
+          echo "[vnc] proses desktop:"
+          pgrep -u "$RUSER" -a 'xfce4-session|xfconfd|xfwm4|xfce4-panel|xfdesktop' | cut -c1-110 || echo "[vnc] tidak ada proses XFCE" >&2
+          sudo tail -n 10 "$UH/.vnc/xfconfd.log" 2>/dev/null || true
+          sudo tail -n 15 "$UH/.vnc/session.log" 2>/dev/null || true
+
       - name: Membuka koneksi jarak jauh
         shell: pwsh
         run: |
@@ -1359,13 +1451,25 @@ jobs:
             $fp = $env:FRP.Split('|')
             if ($fp.Count -ge 3 -and $fp[0] -match '^[^:\s]+:\d+$' -and $fp[1] -and $fp[2] -match '^\d+-\d+$') {
               Write-Host "::add-mask::$($fp[1])"
-              $frp = @{ host = $fp[0].Split(':')[0]; port = [int]$fp[0].Split(':')[1]; token = $fp[1]; lo = [int]$fp[2].Split('-')[0]; hi = [int]$fp[2].Split('-')[1] }
+              $frp = @{ host = $fp[0].Split(':')[0]; port = [int]$fp[0].Split(':')[1]; token = $fp[1]; lo = [int]$fp[2].Split('-')[0]; hi = [int]$fp[2].Split('-')[1]; pref = 0 }
+              # Port pilihan (kolom ke-4): dicoba dulu supaya alamat mesin sama tiap sesi. Kalau sedang dipakai, jatuh ke port acak.
+              if ($fp.Count -ge 4 -and $fp[3] -match '^\d+$') { $pf = [int]$fp[3]; if ($pf -ge $frp.lo -and $pf -le $frp.hi) { $frp.pref = $pf } }
             }
           }
           $useFrp = [bool]$frp
+          # Server bore milik sendiri untuk Free: input frp berbentuk 'bore=HOST' atau 'bore=HOST|SECRET'. Gagal = jatuh ke bore.pub.
+          $boreHost = ''; $boreSecret = ''
+          if (-not $useNgrok -and -not $useFrp -and $env:FRP -like 'bore=*') {
+            $bp = $env:FRP.Substring(5).Split('|')
+            if ($bp[0] -match '^[A-Za-z0-9.-]+$') {
+              $boreHost = $bp[0]
+              if ($bp.Count -ge 2 -and $bp[1] -match '^[A-Za-z0-9_-]+$') { $boreSecret = $bp[1]; Write-Host "::add-mask::$($bp[1])" }
+            }
+          }
           # Mode Dev (RC_MODE=ssh) membuka port 22, mode biasa membuka RDP di 3389.
           $svcPort = 3389; $svcMode = 'rdp'
           if ($env:RC_MODE -eq 'ssh') { $svcPort = 22; $svcMode = 'ssh' }
+          if ($env:RC_MODE -eq 'vnc') { $svcPort = 5901; $svcMode = 'vnc' }
           $webUrl = ''
           $webRestarts = 0
           $webPort = $svcPort
@@ -1455,12 +1559,15 @@ jobs:
           }
 
           function Start-Tunnel {
+            param([string]$bh = 'bore.pub')
             $outf = Join-Path $work 'tunnel.out'
             $errf = Join-Path $work 'tunnel.err'
             Remove-Item $outf, $errf -ErrorAction SilentlyContinue
             if ($useFrp) {
               $cfg = Join-Path $work 'frpc.toml'
-              foreach ($rp in (@(($frp.lo)..($frp.hi)) | Sort-Object { Get-Random })) {
+              $tryPorts = @(@(($frp.lo)..($frp.hi)) | Sort-Object { Get-Random })
+              if ($frp.pref -gt 0) { $tryPorts = @($frp.pref) + @($tryPorts | Where-Object { $_ -ne $frp.pref }) }
+              foreach ($rp in $tryPorts) {
                 Remove-Item $outf, $errf -ErrorAction SilentlyContinue
                 $lines = @(
                   "serverAddr = `"$($frp.host)`"",
@@ -1486,9 +1593,9 @@ jobs:
               }
               return $null
             }
-            if ($useNgrok) { $args2 = @('tcp', [string]$svcPort, '--log=stdout') } else { $args2 = @('local', [string]$svcPort, '--to', 'bore.pub') }
+            if ($useNgrok) { $args2 = @('tcp', [string]$svcPort, '--log=stdout') } else { $args2 = @('local', [string]$svcPort, '--to', $bh); if ($bh -eq $boreHost -and $boreSecret) { $args2 += @('--secret', $boreSecret) } }
             $p = Start-Process -FilePath $exe -ArgumentList $args2 -RedirectStandardOutput $outf -RedirectStandardError $errf -PassThru -NoNewWindow
-            for ($i = 0; $i -lt 40; $i++) {
+            for ($i = 0; $i -lt 25; $i++) {
               Start-Sleep -Seconds 2
               if ($p.HasExited) { break }
               if ($useNgrok) {
@@ -1501,16 +1608,229 @@ jobs:
               } else {
                 $txt = ''
                 foreach ($f in @($outf, $errf)) { if (Test-Path $f) { $txt += [string](Get-Content $f -Raw) } }
-                if ($txt -match 'bore\.pub:(\d+)') { return @{ proc = $p; host = 'bore.pub'; port = [int]$Matches[1] } }
+                $mm = [regex]::Match($txt, 'listening at\s+([^\s:]+):(\d+)')
+                if ($mm.Success) { return @{ proc = $p; host = $mm.Groups[1].Value; port = [int]$mm.Groups[2].Value; via = 'bore'; bh = $bh } }
               }
             }
             if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            if (-not $useNgrok) {
+              $tail = ''
+              foreach ($f in @($outf, $errf)) { if (Test-Path $f) { $tail += [string](Get-Content $f -Raw) } }
+              $lines = @($tail -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 6)
+              if ($lines.Count) { Write-Host ('[tunnel] ' + ($lines -join ' | ')) } else { Write-Host '[tunnel] klien tunnel tidak mengeluarkan pesan (server tidak menjawab).' }
+            }
+            return $null
+          }
+
+          # Free tanpa ngrok/frp memakai jalur gratis (Portal dan bore.pub); loop pemantau di bawah membuat ulang tunnel yang putus.
+          $freeTun = (-not $useNgrok) -and (-not $useFrp)
+
+          # Tunnel Portal (gosuda/portal-tunnel): relay publik komunitas, tanpa akun. Tidak semua relay membuka TCP mentah dan tidak semua yang membuka benar-benar meneruskan,
+          # jadi tiap alamat tcp_addr yang dialokasikan dites dulu (jabat tangan RDP/SSH/VNC lewat relay) dan hanya yang menjawab dipakai. Gagal = lewati ke jalur berikutnya.
+          $script:portalExe = $null
+          $script:portalBad = @{}
+          $script:portalTried = $false
+          function Get-PortalExe {
+            if ($script:portalTried) { return $script:portalExe }
+            $script:portalTried = $true
+            try {
+              $found = $null
+              $cmd = Get-Command portal -ErrorAction SilentlyContinue
+              if ($cmd) { $found = $cmd.Source }
+              if (-not $found) {
+                Write-Host 'Memasang Portal (installer resmi gosuda/portal-tunnel).'
+                if ($IsWindows) {
+                  $inst = Join-Path $work 'portal-install.ps1'
+                  Invoke-WebRequest -Uri 'https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1' -OutFile $inst -TimeoutSec 90
+                  & pwsh -NoProfile -ExecutionPolicy Bypass -File $inst 2>&1 | Out-Host
+                  $env:Path = ([Environment]::GetEnvironmentVariable('Path', 'Machine')) + ';' + ([Environment]::GetEnvironmentVariable('Path', 'User')) + ';' + $env:Path
+                  $cmd = Get-Command portal -ErrorAction SilentlyContinue
+                  if ($cmd) { $found = $cmd.Source }
+                  if (-not $found) {
+                    foreach ($root in @($env:USERPROFILE, $env:LOCALAPPDATA, $env:ProgramFiles)) {
+                      if (-not $root -or -not (Test-Path $root)) { continue }
+                      $hit = Get-ChildItem -Path $root -Filter 'portal.exe' -Recurse -Depth 4 -ErrorAction SilentlyContinue | Select-Object -First 1
+                      if ($hit) { $found = $hit.FullName; break }
+                    }
+                  }
+                } else {
+                  & bash -c 'curl -fsSL --retry 3 https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash' 2>&1 | Out-Host
+                  $lp = Join-Path $HOME '.local/bin/portal'
+                  if (Test-Path $lp) { $found = $lp }
+                  else { $cmd = Get-Command portal -ErrorAction SilentlyContinue; if ($cmd) { $found = $cmd.Source } }
+                }
+              }
+              if ($found) { Write-Host "Portal siap: $found"; $script:portalExe = $found }
+              else { Write-Host '[portal] tidak berhasil dipasang di runner ini.' }
+            } catch { Write-Host ('[portal] pemasangan gagal: ' + $_.Exception.Message) }
+            return $script:portalExe
+          }
+          function Test-Endpoint([string]$h, [int]$p, [string]$mode) {
+            $c = $null
+            try {
+              $c = New-Object System.Net.Sockets.TcpClient
+              $iar = $c.BeginConnect($h, $p, $null, $null)
+              if (-not $iar.AsyncWaitHandle.WaitOne(8000)) { return $false }
+              $c.EndConnect($iar)
+              $st = $c.GetStream()
+              $st.ReadTimeout = 8000
+              $st.WriteTimeout = 5000
+              $buf = New-Object byte[] 8
+              if ($mode -eq 'rdp') {
+                $req = [byte[]](0x03, 0x00, 0x00, 0x13, 0x0e, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00)
+                $st.Write($req, 0, $req.Length)
+                $n = $st.Read($buf, 0, 4)
+                return ($n -ge 2 -and $buf[0] -eq 3 -and $buf[1] -eq 0)
+              }
+              $n = $st.Read($buf, 0, 4)
+              return ($n -ge 3)
+            } catch { return $false }
+            finally { if ($c) { try { $c.Close() } catch { } } }
+          }
+          function Start-Portal {
+            $exe = Get-PortalExe
+            if (-not $exe) { return $null }
+            $outf = Join-Path $work 'portal.out'
+            $errf = Join-Path $work 'portal.err'
+            Remove-Item $outf, $errf -ErrorAction SilentlyContinue
+            $nm = 'rc' + ([string]$env:SID).ToLowerInvariant()
+            $pa = @('expose', [string]$svcPort, '--tcp', '--name', $nm)
+            # identity.json (kunci anonim Portal) dibuat di folder kerja sementara, bukan di repository.
+            $p = Start-Process -FilePath $exe -ArgumentList $pa -WorkingDirectory $work -RedirectStandardOutput $outf -RedirectStandardError $errf -PassThru -NoNewWindow
+            $cands = New-Object System.Collections.ArrayList
+            $tested = @{}
+            $txt = ''
+            # Tiap alamat diuji begitu muncul, lalu klien dibiarkan hidup sampai ~60 dtk: relay yang kehabisan port (tcp_port_exhausted) mengulang sendiri
+            # tiap 3 dtk dan bisa dapat port belakangan. Relay yang pernah gagal diuji sekali saja supaya tidak menghabiskan waktu.
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 2
+              $txt = ''
+              foreach ($f in @($outf, $errf)) { if (Test-Path $f) { $txt += [string](Get-Content $f -Raw -ErrorAction SilentlyContinue) } }
+              foreach ($m in [regex]::Matches($txt, 'tcp_addr=([A-Za-z0-9.-]+):(\d+)')) {
+                $key = $m.Groups[1].Value + ':' + $m.Groups[2].Value
+                if (-not ($cands | Where-Object { $_.key -eq $key })) { [void]$cands.Add(@{ key = $key; host = $m.Groups[1].Value; port = [int]$m.Groups[2].Value }) }
+              }
+              foreach ($c in @($cands)) {
+                if ($i -lt 3) { break }  # beri relay beberapa detik untuk siap meneruskan sebelum diuji
+                if ($tested.ContainsKey($c.key)) { continue }
+                $tested[$c.key] = $true
+                Write-Host ('[portal] relay ' + $c.host + ' membuka TCP, menguji.')
+                $tries = if ($script:portalBad.ContainsKey($c.host)) { 1 } else { 2 }
+                for ($k = 0; $k -lt $tries; $k++) {
+                  if ($k -gt 0) { Start-Sleep -Seconds 2 }
+                  if (Test-Endpoint $c.host $c.port $svcMode) { return @{ proc = $p; host = $c.host; port = $c.port; via = 'portal' } }
+                }
+                $script:portalBad[$c.host] = $true
+                Write-Host ('[portal] relay ' + $c.host + ' tidak meneruskan trafik, dilewati.')
+              }
+              if ($p.HasExited) { break }
+            }
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            $tail = @($txt -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 6)
+            if ($tail.Count) { Write-Host ('[portal] ' + ($tail -join ' | ')) } else { Write-Host '[portal] tidak ada keluaran dari klien.' }
+            return $null
+          }
+
+          # freefrp.com: server frp PUBLIK (token umum, tanpa akun), jalur cadangan untuk Free. Operator tidak memberi jaminan (tanpa SLA, IP bisa berubah
+          # tanpa pemberitahuan, bandwidth berkelanjutan >=30 Mbps = blok /24). Kalau alamat berubah, ubah baris di bawah lalu regenerasi api/_workflow.js.
+          # Klien frpc disamakan dengan versi server (0.68.0). Gagal di sini tidak menghentikan apa pun: lewati ke jalur berikutnya.
+          $ffHost = '140.238.31.98'; $ffPort = 8000; $ffToken = 'public.freefrp.com'; $ffLo = 10000; $ffHi = 60000
+          $script:ffExe = $null
+          $script:ffTried = $false
+          function Get-FreeFrpExe {
+            if ($script:ffTried) { return $script:ffExe }
+            $script:ffTried = $true
+            try {
+              $fv = '0.68.0'
+              $dir = Join-Path $work 'ffrp'
+              New-Item -ItemType Directory -Force -Path $dir | Out-Null
+              if ($IsWindows) {
+                $arc = Join-Path $work 'ffrp.zip'
+                Invoke-WebRequest -Uri "https://github.com/fatedier/frp/releases/download/v$fv/frp_${fv}_windows_amd64.zip" -OutFile $arc -TimeoutSec 90
+                Expand-Archive -Path $arc -DestinationPath $dir -Force
+                $e = Join-Path (Join-Path $dir "frp_${fv}_windows_amd64") 'frpc.exe'
+              } else {
+                $arc = Join-Path $work 'ffrp.tgz'
+                Invoke-WebRequest -Uri "https://github.com/fatedier/frp/releases/download/v$fv/frp_${fv}_linux_amd64.tar.gz" -OutFile $arc -TimeoutSec 90
+                tar -xzf $arc -C $dir
+                $e = Join-Path (Join-Path $dir "frp_${fv}_linux_amd64") 'frpc'
+                chmod +x $e
+              }
+              if (Test-Path $e) { $script:ffExe = $e } else { Write-Host '[freefrp] frpc tidak ditemukan setelah diunduh.' }
+            } catch { Write-Host ('[freefrp] unduh frpc gagal: ' + $_.Exception.Message) }
+            return $script:ffExe
+          }
+          function Start-FreeFrp {
+            $fe = Get-FreeFrpExe
+            if (-not $fe) { return $null }
+            $outf = Join-Path $work 'ffrp.out'
+            $errf = Join-Path $work 'ffrp.err'
+            $cfg = Join-Path $work 'ffrp.toml'
+            $txt = ''
+            foreach ($rp in @(@($ffLo..$ffHi) | Get-Random -Count 6)) {
+              Remove-Item $outf, $errf -ErrorAction SilentlyContinue
+              $lines = @(
+                "serverAddr = `"$ffHost`"",
+                "serverPort = $ffPort",
+                "auth.token = `"$ffToken`"",
+                '[[proxies]]',
+                "name = `"rc$($env:SID)`"",
+                'type = "tcp"',
+                'localIP = "127.0.0.1"',
+                "localPort = $svcPort",
+                "remotePort = $rp"
+              )
+              Set-Content -Path $cfg -Value $lines -Encoding ascii
+              $p = Start-Process -FilePath $fe -ArgumentList @('-c', $cfg) -RedirectStandardOutput $outf -RedirectStandardError $errf -PassThru -NoNewWindow
+              $ok = $false
+              for ($i = 0; $i -lt 12; $i++) {
+                Start-Sleep -Seconds 1
+                $txt = ''
+                foreach ($f in @($outf, $errf)) { if (Test-Path $f) { $txt += [string](Get-Content $f -Raw -ErrorAction SilentlyContinue) } }
+                if ($txt -match 'start proxy success') { $ok = $true; break }
+                if ($p.HasExited -or $txt -match 'start error|already used|login to the server failed') { break }
+              }
+              if ($ok) {
+                # server publik bisa menerima proxy tapi tidak meneruskan: uji jabat tangan lewat alamat publik sebelum dipakai
+                Start-Sleep -Seconds 2
+                $good = $false
+                for ($k = 0; $k -lt 2 -and -not $good; $k++) { if ($k -gt 0) { Start-Sleep -Seconds 2 }; $good = Test-Endpoint $ffHost $rp $svcMode }
+                if ($good) { return @{ proc = $p; host = $ffHost; port = $rp; via = 'freefrp' } }
+                Write-Host '[freefrp] proxy terpasang tapi server tidak meneruskan trafik.'
+                if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+                break
+              }
+              if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+              # server tidak terjangkau atau token ditolak: ganti port tidak membantu
+              if ($txt -notmatch 'already used|start error') { break }
+            }
+            $tail = @($txt -split "`r?`n" | Where-Object { $_ } | Select-Object -Last 4)
+            if ($tail.Count) { Write-Host ('[freefrp] ' + ($tail -join ' | ')) } else { Write-Host '[freefrp] tidak ada keluaran dari klien.' }
             return $null
           }
 
           $t = $null
-          for ($a = 0; $a -lt 3 -and -not $t; $a++) { $t = Start-Tunnel }
-          if (-not $t) { throw 'Tidak bisa membuka tunnel. Coba lagi sebentar lagi.' }
+          # c = server bore sendiri, o = relay publik Portal, b = bore.pub, f = server frp publik freefrp.com
+          $plan = if ($boreHost) { @('c', 'c', 'b', 'f', 'o', 'o') } else { @('b', 'f', 'b', 'f', 'o', 'o') }
+          if (-not $freeTun) { $plan = @('b', 'b', 'b', 'b', 'b', 'b') }
+          $boreFail = 0
+          for ($a = 0; $a -lt 6 -and -not $t; $a++) {
+            # bore.pub yang tidak bisa dihubungi memakan ~50 dtk per percobaan: setelah gagal 2x, lewati.
+            if ($freeTun -and $plan[$a] -eq 'b' -and $boreFail -ge 2) { continue }
+            if ($a -gt 0) { Write-Host ("Tunnel gagal, mencoba lagi ({0}/6)..." -f ($a + 1)); Start-Sleep -Seconds ([Math]::Min(5 * $a, 10)) }
+            switch ($plan[$a]) {
+              'o' { Write-Host 'Tunnel: relay publik Portal'; $t = Start-Portal }
+              'f' { Write-Host 'Tunnel: server frp publik freefrp.com (cadangan)'; $t = Start-FreeFrp }
+              'c' { Write-Host "Tunnel: server bore Runovacloud"; $t = Start-Tunnel -bh $boreHost }
+              default { $t = Start-Tunnel; if (-not $t -and $freeTun) { $boreFail++ } }
+            }
+          }
+          if (-not $t) {
+            if ($useFrp) { throw 'Relay Runovacloud tidak bisa dihubungi. Coba buat sesi lagi beberapa menit lagi.' }
+            throw 'Tunnel gratis (Portal, bore.pub, dan freefrp.com) sedang tidak bisa dihubungi. Coba buat sesi lagi beberapa menit lagi, atau pakai Pro untuk relay Runovacloud yang lebih stabil.'
+          }
+          if ($t.via -eq 'portal') { Write-Host 'Tunnel: relay publik Portal (milik komunitas). Alamat bisa berubah kalau relay berganti, buka lagi halaman sesi untuk alamat terbaru.' }
+          if ($t.via -eq 'freefrp') { Write-Host 'Tunnel: server frp publik freefrp.com (milik pihak ketiga, tanpa jaminan). Alamat bisa berubah kalau server berganti, buka lagi halaman sesi untuk alamat terbaru.' }
 
           # Terminal di browser (Mode Dev): ttyd di 127.0.0.1:7681 + cloudflared quick tunnel (https), dikunci basic auth (username + password sesi).
           # Gagal di sini tidak menghentikan sesi: SSH tetap jalan. URL tidak dicetak ke log.
@@ -1591,6 +1911,8 @@ jobs:
           }
           if ($idleMin -gt 0) { Write-Host "Hentikan otomatis aktif: $idleMin menit tanpa koneksi." }
           $restarts = 0
+          $nextPortalCheck = [DateTimeOffset]::UtcNow.AddMinutes(3)
+          $portalFails = 0
           $nextSync = [DateTimeOffset]::UtcNow.AddMinutes(5)
           $nextProf = [DateTimeOffset]::UtcNow.AddMinutes(15)
           $nextState = [DateTimeOffset]::UtcNow.AddMinutes(30)
@@ -1657,6 +1979,7 @@ jobs:
               Invoke-RestMethod -Method Post -Uri ($env:DRIVE_API.TrimEnd('/') + '/api/tg') -ContentType 'application/json' -Body ($b | ConvertTo-Json -Compress) -TimeoutSec 20 | Out-Null
             } catch { Write-Host 'Notifikasi Telegram gagal dikirim.' }
           }
+          if ($gen -le 0 -and $t -and $t.host) { Send-Tg 'ready' @{ addr = ('{0}:{1}' -f $t.host, $t.port) } }
           function Get-ExtendRequest {
             try {
               $p = "repos/$($env:GITHUB_REPOSITORY)/contents/.runova/$($env:SID).extend"
@@ -1740,8 +2063,34 @@ jobs:
             if ($t.proc.HasExited -and $restarts -lt 10) {
               $restarts++
               Write-Host "Tunnel terputus, mencoba lagi ($restarts)."
-              $n = Start-Tunnel
+              if ($t.via -eq 'portal' -or $t.via -eq 'freefrp') {
+                # urutan jalur: freefrp, bore, Portal (Portal paling belakang)
+                $n = Start-FreeFrp
+                if (-not $n) { $n = Start-Tunnel -bh $(if ($boreHost) { $boreHost } else { 'bore.pub' }) }
+                if (-not $n) { $n = Start-Portal }
+              }
+              else {
+                $n = Start-Tunnel -bh $(if ($t.bh) { $t.bh } else { 'bore.pub' })
+                if (-not $n -and $boreHost -and $t.bh -ne 'bore.pub') { $n = Start-Tunnel }
+              }
               if ($n) { $t = $n; Publish-Session -Addr $t.host -Port $t.port -Expires $endStr }
+            }
+            # Relay Portal / freefrp bisa berhenti meneruskan trafik padahal klien masih hidup: uji alamat tiap 3 menit, dua kali gagal berturut-turut = pilih jalur lain.
+            if (($t.via -eq 'portal' -or $t.via -eq 'freefrp') -and -not $t.proc.HasExited -and [DateTimeOffset]::UtcNow -ge $nextPortalCheck) {
+              $nextPortalCheck = [DateTimeOffset]::UtcNow.AddMinutes(3)
+              if (Test-Endpoint $t.host $t.port $svcMode) { $portalFails = 0 }
+              else {
+                $portalFails++
+                if ($portalFails -ge 2 -and $restarts -lt 10) {
+                  $restarts++; $portalFails = 0
+                  Write-Host 'Relay tidak menjawab, memilih jalur lain.'
+                  Stop-Process -Id $t.proc.Id -Force -ErrorAction SilentlyContinue
+                  $n = Start-FreeFrp
+                  if (-not $n) { $n = Start-Tunnel -bh $(if ($boreHost) { $boreHost } else { 'bore.pub' }) }
+                  if (-not $n) { $n = Start-Portal }
+                  if ($n) { $t = $n; Publish-Session -Addr $t.host -Port $t.port -Expires $endStr }
+                }
+              }
             }
             if ($env:RC_WEB -eq '1' -and $webRestarts -lt 5 -and (-not $web.ttyd -or $web.ttyd.HasExited -or $web.cf.HasExited)) {
               $webRestarts++
